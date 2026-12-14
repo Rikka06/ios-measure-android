@@ -4,6 +4,7 @@ import android.content.Context
 import android.opengl.Matrix
 import androidx.compose.ui.geometry.Offset
 import com.google.ar.core.Anchor
+import com.google.ar.core.ArCoreApk
 import com.google.ar.core.Config
 import com.google.ar.core.Frame
 import com.google.ar.core.HitResult
@@ -27,7 +28,14 @@ class ArMeasureController(
     private val context: Context,
     private val audioEngine: TactileAudioEngine
 ) {
+    val sessionLock = Any()
+
+    @Volatile
     var session: Session? = null
+        private set
+
+    @Volatile
+    var hasRenderedFrame: Boolean = false
         private set
 
     private val _uiState = MutableStateFlow(ArUiState())
@@ -57,42 +65,60 @@ class ArMeasureController(
     private val projMatrix = FloatArray(16)
     private val viewProjMatrix = FloatArray(16)
 
-    // Smooth reticle tilt
     private var smoothTiltX = 0f
     private var smoothTiltY = 0f
 
-    fun resumeSession(): Boolean {
+    fun isArCoreReady(): Boolean {
         return try {
-            if (session == null) {
-                val s = Session(context)
-                val config = Config(s).apply {
-                    planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
-                    depthMode = if (s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
-                        Config.DepthMode.AUTOMATIC
-                    } else {
-                        Config.DepthMode.DISABLED
-                    }
-                    focusMode = Config.FocusMode.AUTO
-                    updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
-                }
-                s.configure(config)
-                session = s
-            }
-            session?.resume()
-            true
-        } catch (_: Exception) {
+            val availability = ArCoreApk.getInstance().checkAvailability(context)
+            availability == ArCoreApk.Availability.SUPPORTED_INSTALLED
+        } catch (_: Throwable) {
             false
         }
     }
 
+    fun resumeSession(): Boolean {
+        synchronized(sessionLock) {
+            return try {
+                if (!isArCoreReady()) return false
+                if (session == null) {
+                    val s = Session(context)
+                    val config = Config(s).apply {
+                        planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
+                        depthMode = if (s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
+                            Config.DepthMode.AUTOMATIC
+                        } else {
+                            Config.DepthMode.DISABLED
+                        }
+                        focusMode = Config.FocusMode.AUTO
+                        updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
+                    }
+                    s.configure(config)
+                    session = s
+                }
+                session?.resume()
+                true
+            } catch (_: Throwable) {
+                runCatching { session?.close() }
+                session = null
+                false
+            }
+        }
+    }
+
     fun pauseSession() {
-        session?.pause()
+        synchronized(sessionLock) {
+            runCatching { session?.pause() }
+        }
     }
 
     fun closeSession() {
-        clearAll()
-        session?.close()
-        session = null
+        synchronized(sessionLock) {
+            clearAll()
+            runCatching { session?.close() }
+            session = null
+            hasRenderedFrame = false
+        }
     }
 
     fun setViewport(width: Int, height: Int) {
@@ -116,97 +142,96 @@ class ArMeasureController(
     }
 
     fun addOrClosePoint() {
-        val s = session ?: return
+        synchronized(sessionLock) {
+            val s = session ?: return
 
-        if (isExtruding) {
-            // Confirm extrusion volume
-            val polyId = extrudeBasePolygonId
-            val idx = polygons.indexOfFirst { it.id == polyId }
-            if (idx >= 0 && currentExtrudeHeight > 0.01f) {
-                val poly = polygons[idx]
-                polygons[idx] = poly.copy(extrudedHeightMeters = currentExtrudeHeight)
-                val volLiters = poly.areaSqMeters * currentExtrudeHeight * 1000f
-                historyRecords.add(
-                    0,
-                    MeasurementRecord(
-                        id = nextId++,
-                        label = String.format("%.1f L", volLiters),
-                        rawMeters = currentExtrudeHeight,
-                        isArea = true
+            if (isExtruding) {
+                val polyId = extrudeBasePolygonId
+                val idx = polygons.indexOfFirst { it.id == polyId }
+                if (idx >= 0 && currentExtrudeHeight > 0.01f) {
+                    val poly = polygons[idx]
+                    polygons[idx] = poly.copy(extrudedHeightMeters = currentExtrudeHeight)
+                    val volLiters = poly.areaSqMeters * currentExtrudeHeight * 1000f
+                    historyRecords.add(
+                        0,
+                        MeasurementRecord(
+                            id = nextId++,
+                            label = String.format("%.1f L", volLiters),
+                            rawMeters = currentExtrudeHeight,
+                            isArea = true
+                        )
                     )
-                )
-                audioEngine.playLoopClosed(true)
+                    audioEngine.playLoopClosed(true)
+                }
+                isExtruding = false
+                extrudeBasePolygonId = null
+                currentExtrudeHeight = 0f
+                return
             }
-            isExtruding = false
-            extrudeBasePolygonId = null
-            currentExtrudeHeight = 0f
-            return
-        }
 
-        val targetPose = snappedTargetAnchor?.pose ?: lastHitPose ?: return
-        val newAnchor = snappedTargetAnchor ?: runCatching { s.createAnchor(targetPose) }.getOrNull() ?: return
+            val targetPose = snappedTargetAnchor?.pose ?: lastHitPose ?: return
+            val newAnchor = snappedTargetAnchor ?: runCatching { s.createAnchor(targetPose) }.getOrNull() ?: return
 
-        val currentStart = activeStartAnchor
-        if (currentStart == null) {
-            activeStartAnchor = newAnchor
-            chainAnchors.clear()
-            chainAnchors.add(newAnchor)
-            audioEngine.playAnchorDrop(0f)
-        } else {
-            val length = distance3D(currentStart.pose, newAnchor.pose)
-            if (length < 0.005f) return
+            val currentStart = activeStartAnchor
+            if (currentStart == null) {
+                activeStartAnchor = newAnchor
+                chainAnchors.clear()
+                chainAnchors.add(newAnchor)
+                audioEngine.playAnchorDrop(0f)
+            } else {
+                val length = distance3D(currentStart.pose, newAnchor.pose)
+                if (length < 0.005f) return
 
-            val rightAngle = isRightAngleWithPrevious(currentStart.pose, newAnchor.pose)
-            val segId = nextId++
-            segments.add(
-                MeasureSegment3D(
-                    id = segId,
-                    startAnchor = currentStart,
-                    endAnchor = newAnchor
-                )
-            )
-            historyRecords.add(
-                0,
-                MeasurementRecord(
-                    id = segId,
-                    label = _uiState.value.unit.formatLength(length),
-                    rawMeters = length,
-                    isArea = false
-                )
-            )
-
-            // Check if closing a polygon loop (3+ points and snapped to first chain anchor)
-            val firstInChain = chainAnchors.firstOrNull()
-            if (chainAnchors.size >= 3 && firstInChain != null &&
-                distance3D(newAnchor.pose, firstInChain.pose) < 0.04f
-            ) {
-                val area = computePolygonArea3D(chainAnchors.map { it.pose })
-                val prop = detectProportion(chainAnchors.map { it.pose })
-                val polyId = nextId++
-                polygons.add(
-                    ClosedPolygon3D(
-                        id = polyId,
-                        anchors = chainAnchors.toList(),
-                        areaSqMeters = area,
-                        proportionGlyph = prop
+                val segId = nextId++
+                segments.add(
+                    MeasureSegment3D(
+                        id = segId,
+                        startAnchor = currentStart,
+                        endAnchor = newAnchor
                     )
                 )
                 historyRecords.add(
                     0,
                     MeasurementRecord(
-                        id = polyId,
-                        label = _uiState.value.unit.formatArea(area),
-                        rawMeters = area,
-                        isArea = true
+                        id = segId,
+                        label = _uiState.value.unit.formatLength(length),
+                        rawMeters = length,
+                        isArea = false
                     )
                 )
-                audioEngine.playLoopClosed(prop != ProportionGlyph.NONE)
-                activeStartAnchor = null
-                chainAnchors.clear()
-            } else {
-                chainAnchors.add(newAnchor)
-                activeStartAnchor = newAnchor
-                audioEngine.playAnchorDrop(length)
+
+                val firstInChain = chainAnchors.firstOrNull()
+                if (chainAnchors.size >= 3 && firstInChain != null &&
+                    distance3D(newAnchor.pose, firstInChain.pose) < 0.04f
+                ) {
+                    val area = computePolygonArea3D(chainAnchors.map { it.pose })
+                    val prop = detectProportion(chainAnchors.map { it.pose })
+                    val polyId = nextId++
+                    polygons.add(
+                        ClosedPolygon3D(
+                            id = polyId,
+                            anchors = chainAnchors.toList(),
+                            areaSqMeters = area,
+                            proportionGlyph = prop
+                        )
+                    )
+                    historyRecords.add(
+                        0,
+                        MeasurementRecord(
+                            id = polyId,
+                            label = _uiState.value.unit.formatArea(area),
+                            rawMeters = area,
+                            isArea = true
+                        )
+                    )
+                    audioEngine.playLoopClosed(prop != ProportionGlyph.NONE)
+                    activeStartAnchor = null
+                    chainAnchors.clear()
+                } else {
+                    chainAnchors.add(newAnchor)
+                    activeStartAnchor = newAnchor
+                    audioEngine.playAnchorDrop(length)
+                }
             }
         }
     }
@@ -221,51 +246,58 @@ class ArMeasureController(
     }
 
     fun undo() {
-        if (isExtruding) {
-            isExtruding = false
-            extrudeBasePolygonId = null
-            currentExtrudeHeight = 0f
-            audioEngine.playUndo()
-            return
-        }
-        if (activeStartAnchor != null && chainAnchors.size <= 1) {
-            activeStartAnchor?.detach()
-            activeStartAnchor = null
-            chainAnchors.clear()
-            audioEngine.playUndo()
-            return
-        }
-        if (segments.isNotEmpty()) {
-            val removed = segments.removeAt(segments.lastIndex)
-            if (chainAnchors.isNotEmpty()) {
-                chainAnchors.removeAt(chainAnchors.lastIndex)
-                activeStartAnchor = chainAnchors.lastOrNull()
-            } else {
-                activeStartAnchor = null
+        synchronized(sessionLock) {
+            if (isExtruding) {
+                isExtruding = false
+                extrudeBasePolygonId = null
+                currentExtrudeHeight = 0f
+                audioEngine.playUndo()
+                return
             }
-            historyRecords.removeAll { it.id == removed.id }
-            audioEngine.playUndo()
+            if (activeStartAnchor != null && chainAnchors.size <= 1) {
+                runCatching { activeStartAnchor?.detach() }
+                activeStartAnchor = null
+                chainAnchors.clear()
+                audioEngine.playUndo()
+                return
+            }
+            if (segments.isNotEmpty()) {
+                val removed = segments.removeAt(segments.lastIndex)
+                if (chainAnchors.isNotEmpty()) {
+                    chainAnchors.removeAt(chainAnchors.lastIndex)
+                    activeStartAnchor = chainAnchors.lastOrNull()
+                } else {
+                    activeStartAnchor = null
+                }
+                historyRecords.removeAll { it.id == removed.id }
+                audioEngine.playUndo()
+            }
         }
     }
 
     fun clearAll() {
-        isExtruding = false
-        extrudeBasePolygonId = null
-        currentExtrudeHeight = 0f
-        activeStartAnchor = null
-        snappedTargetAnchor = null
-        segments.forEach {
-            runCatching { it.startAnchor.detach() }
-            runCatching { it.endAnchor.detach() }
+        synchronized(sessionLock) {
+            isExtruding = false
+            extrudeBasePolygonId = null
+            currentExtrudeHeight = 0f
+            activeStartAnchor = null
+            snappedTargetAnchor = null
+            segments.forEach {
+                runCatching { it.startAnchor.detach() }
+                runCatching { it.endAnchor.detach() }
+            }
+            segments.clear()
+            polygons.clear()
+            chainAnchors.clear()
+            historyRecords.clear()
+            audioEngine.playUndo()
         }
-        segments.clear()
-        polygons.clear()
-        chainAnchors.clear()
-        historyRecords.clear()
-        audioEngine.playUndo()
     }
 
     fun onFrameUpdate(frame: Frame) {
+        if (frame.timestamp != 0L) {
+            hasRenderedFrame = true
+        }
         val camera = frame.camera
         if (camera.trackingState != TrackingState.TRACKING) {
             _uiState.value = _uiState.value.copy(
@@ -291,11 +323,10 @@ class ArMeasureController(
 
         lastHitPose = bestHit?.hitPose
 
-        // Compute surface normal tilt for perspective reticle
         var targetTiltX = 0f
         var targetTiltY = 0f
         if (bestHit != null) {
-            val yAxis = bestHit.hitPose.yAxis // surface normal
+            val yAxis = bestHit.hitPose.yAxis
             val camNormal = FloatArray(4)
             Matrix.multiplyMV(camNormal, 0, viewMatrix, 0, floatArrayOf(yAxis[0], yAxis[1], yAxis[2], 0f), 0)
             targetTiltX = Math.toDegrees(atan2(camNormal[1].toDouble(), camNormal[2].toDouble())).toFloat()
@@ -306,7 +337,6 @@ class ArMeasureController(
         smoothTiltX += (targetTiltX - smoothTiltX) * 0.25f
         smoothTiltY += (targetTiltY - smoothTiltY) * 0.25f
 
-        // Check magnetic snap to existing anchors
         var candidateSnap: Anchor? = null
         var bestDistPx = 56f
         val allAnchors = buildList {
@@ -333,7 +363,6 @@ class ArMeasureController(
         }
         wasSnappedPoint = isSnapped
 
-        // Live preview line & harmonic detents
         val startA = activeStartAnchor
         val endPose = candidateSnap?.pose ?: bestHit?.hitPose
         var previewLen: Float? = null
@@ -369,13 +398,12 @@ class ArMeasureController(
             lastRoundDecimeter = -1
         }
 
-        // Update vertical extrusion height from camera pitch above polygon
         if (isExtruding) {
             val poly = polygons.firstOrNull { it.id == extrudeBasePolygonId }
             if (poly != null && poly.anchors.isNotEmpty()) {
                 val baseY = poly.anchors.map { it.pose.ty() }.average().toFloat()
                 val camPose = camera.pose
-                val forward = camPose.zAxis // -Z is forward
+                val forward = camPose.zAxis
                 val pitch = -forward[1]
                 val horizDist = kotlin.math.hypot(
                     camPose.tx() - poly.anchors[0].pose.tx(),
@@ -386,7 +414,6 @@ class ArMeasureController(
             }
         }
 
-        // Project all segments
         val projSegments = segments.mapNotNull { seg ->
             val p1 = projectPose(seg.startAnchor.pose) ?: return@mapNotNull null
             val p2 = projectPose(seg.endAnchor.pose) ?: return@mapNotNull null
@@ -401,7 +428,6 @@ class ArMeasureController(
             )
         }
 
-        // Project all polygons
         val projPolygons = polygons.mapNotNull { poly ->
             val pts = poly.anchors.mapNotNull { projectPose(it.pose) }
             if (pts.size < 3) return@mapNotNull null
@@ -513,8 +539,8 @@ class ArMeasureController(
 
     private fun detectProportion(poses: List<Pose>): ProportionGlyph {
         if (poses.size != 4) return ProportionGlyph.NONE
-        val d0 = distance3D(poses[0].poseOrSelf(), poses[1].poseOrSelf())
-        val d1 = distance3D(poses[1].poseOrSelf(), poses[2].poseOrSelf())
+        val d0 = distance3D(poses[0], poses[1])
+        val d1 = distance3D(poses[1], poses[2])
         if (d0 < 0.02f || d1 < 0.02f) return ProportionGlyph.NONE
         val ratio = if (d0 > d1) d0 / d1 else d1 / d0
         return when {
@@ -523,6 +549,4 @@ class ArMeasureController(
             else -> ProportionGlyph.NONE
         }
     }
-
-    private fun Pose.poseOrSelf(): Pose = this
 }

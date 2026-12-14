@@ -5,9 +5,11 @@ import android.graphics.Bitmap
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
+import android.os.Build
 import android.view.Surface
 import android.view.WindowManager
 import com.google.ar.core.Coordinates2d
+import com.google.ar.core.Session
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -44,10 +46,13 @@ private class ArCameraRenderer(
     private var shaderProgram = 0
     private var positionAttrib = 0
     private var texCoordAttrib = 0
+    private var textureUniform = 0
 
     private var viewportW = 1080
     private var viewportH = 2400
     private var displayRotation = Surface.ROTATION_0
+    private var boundSession: Session? = null
+    private var hasValidTexCoords = false
 
     @Volatile
     var pendingCaptureCallback: ((Bitmap) -> Unit)? = null
@@ -56,12 +61,6 @@ private class ArCameraRenderer(
         .order(ByteOrder.nativeOrder())
         .asFloatBuffer()
         .put(floatArrayOf(-1f, -1f, -1f, 1f, 1f, -1f, 1f, 1f))
-        .apply { position(0) }
-
-    private val quadTexCoords: FloatBuffer = ByteBuffer.allocateDirect(4 * 2 * 4)
-        .order(ByteOrder.nativeOrder())
-        .asFloatBuffer()
-        .put(floatArrayOf(0f, 1f, 0f, 0f, 1f, 1f, 1f, 0f))
         .apply { position(0) }
 
     private val transformedTexCoords: FloatBuffer = ByteBuffer.allocateDirect(4 * 2 * 4)
@@ -111,6 +110,9 @@ private class ArCameraRenderer(
         }
         positionAttrib = GLES20.glGetAttribLocation(shaderProgram, "a_Position")
         texCoordAttrib = GLES20.glGetAttribLocation(shaderProgram, "a_TexCoord")
+        textureUniform = GLES20.glGetUniformLocation(shaderProgram, "sTexture")
+        boundSession = null
+        hasValidTexCoords = false
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -119,65 +121,76 @@ private class ArCameraRenderer(
         GLES20.glViewport(0, 0, viewportW, viewportH)
         controller.setViewport(viewportW, viewportH)
 
-        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        @Suppress("DEPRECATION")
-        displayRotation = wm.defaultDisplay.rotation
-        controller.session?.setDisplayGeometry(displayRotation, viewportW, viewportH)
+        displayRotation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            context.display?.rotation ?: Surface.ROTATION_0
+        } else {
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.rotation
+        }
+        hasValidTexCoords = false
     }
 
     override fun onDrawFrame(gl: GL10?) {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
-        val session = controller.session ?: return
 
-        try {
-            session.setCameraTextureName(cameraTextureId)
-            session.setDisplayGeometry(displayRotation, viewportW, viewportH)
-            val frame = session.update()
+        synchronized(controller.sessionLock) {
+            val session = controller.session ?: return
+            try {
+                if (boundSession !== session) {
+                    session.setCameraTextureName(cameraTextureId)
+                    boundSession = session
+                    hasValidTexCoords = false
+                }
+                session.setDisplayGeometry(displayRotation, viewportW, viewportH)
+                val frame = session.update()
 
-            if (frame.hasDisplayGeometryChanged()) {
-                frame.transformCoordinates2d(
-                    Coordinates2d.OPENGL_NORMALIZED_DEVICE_COORDINATES,
-                    quadVertices,
-                    Coordinates2d.TEXTURE_NORMALIZED,
-                    transformedTexCoords
-                )
-            } else {
-                frame.transformCoordinates2d(
-                    Coordinates2d.OPENGL_NORMALIZED_DEVICE_COORDINATES,
-                    quadVertices,
-                    Coordinates2d.TEXTURE_NORMALIZED,
-                    transformedTexCoords
-                )
+                if (frame.timestamp == 0L) return
+
+                if (!hasValidTexCoords || frame.hasDisplayGeometryChanged()) {
+                    quadVertices.position(0)
+                    transformedTexCoords.position(0)
+                    frame.transformCoordinates2d(
+                        Coordinates2d.OPENGL_NORMALIZED_DEVICE_COORDINATES,
+                        quadVertices,
+                        Coordinates2d.TEXTURE_NORMALIZED,
+                        transformedTexCoords
+                    )
+                    hasValidTexCoords = true
+                }
+
+                GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+                GLES20.glDepthMask(false)
+                GLES20.glUseProgram(shaderProgram)
+
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTextureId)
+                GLES20.glUniform1i(textureUniform, 0)
+
+                quadVertices.position(0)
+                GLES20.glVertexAttribPointer(positionAttrib, 2, GLES20.GL_FLOAT, false, 0, quadVertices)
+                GLES20.glEnableVertexAttribArray(positionAttrib)
+
+                transformedTexCoords.position(0)
+                GLES20.glVertexAttribPointer(texCoordAttrib, 2, GLES20.GL_FLOAT, false, 0, transformedTexCoords)
+                GLES20.glEnableVertexAttribArray(texCoordAttrib)
+
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+                GLES20.glDisableVertexAttribArray(positionAttrib)
+                GLES20.glDisableVertexAttribArray(texCoordAttrib)
+                GLES20.glDepthMask(true)
+
+                controller.onFrameUpdate(frame)
+
+                pendingCaptureCallback?.let { cb ->
+                    pendingCaptureCallback = null
+                    val bmp = readPixelsToBitmap(viewportW, viewportH)
+                    cb(bmp)
+                }
+            } catch (_: Throwable) {
+                // Ignore transient lifecycle errors
             }
-
-            GLES20.glDisable(GLES20.GL_DEPTH_TEST)
-            GLES20.glUseProgram(shaderProgram)
-
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTextureId)
-
-            quadVertices.position(0)
-            GLES20.glVertexAttribPointer(positionAttrib, 2, GLES20.GL_FLOAT, false, 0, quadVertices)
-            GLES20.glEnableVertexAttribArray(positionAttrib)
-
-            transformedTexCoords.position(0)
-            GLES20.glVertexAttribPointer(texCoordAttrib, 2, GLES20.GL_FLOAT, false, 0, transformedTexCoords)
-            GLES20.glEnableVertexAttribArray(texCoordAttrib)
-
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-
-            GLES20.glDisableVertexAttribArray(positionAttrib)
-            GLES20.glDisableVertexAttribArray(texCoordAttrib)
-
-            controller.onFrameUpdate(frame)
-
-            pendingCaptureCallback?.let { cb ->
-                pendingCaptureCallback = null
-                val bmp = readPixelsToBitmap(viewportW, viewportH)
-                cb(bmp)
-            }
-        } catch (_: Exception) {
-            // Gracefully ignore transient frame errors during lifecycle transitions
         }
     }
 

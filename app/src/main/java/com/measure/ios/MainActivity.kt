@@ -34,7 +34,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import com.measure.ios.ar.ArMeasureController
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.measure.ios.ar.HybridMeasureController
 import com.measure.ios.audio.TactileAudioEngine
 import com.measure.ios.level.LevelSensorEngine
 import com.measure.ios.ui.components.LiquidGlassCircleButton
@@ -59,6 +62,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun MeasureApp() {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
     var hasCameraPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -72,6 +77,20 @@ private fun MeasureApp() {
         hasCameraPermission = granted
     }
 
+    // Re-check camera permission on resume (e.g., if granted via system Settings)
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasCameraPermission = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     LaunchedEffect(Unit) {
         if (!hasCameraPermission) {
             permissionLauncher.launch(Manifest.permission.CAMERA)
@@ -79,14 +98,14 @@ private fun MeasureApp() {
     }
 
     val audioEngine = remember { TactileAudioEngine(context) }
-    val arController = remember { ArMeasureController(context, audioEngine) }
+    val hybridController = remember { HybridMeasureController(context, audioEngine) }
     val levelEngine = remember {
         LevelSensorEngine(context, onZeroLocked = { audioEngine.playLevelLock() })
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            arController.closeSession()
+            hybridController.onDestroy()
             levelEngine.stop()
         }
     }
@@ -108,7 +127,7 @@ private fun MeasureApp() {
                 MeasureTab.MEASURE -> {
                     if (hasCameraPermission) {
                         MeasureScreen(
-                            controller = arController,
+                            controller = hybridController,
                             audioEngine = audioEngine
                         )
                     } else {

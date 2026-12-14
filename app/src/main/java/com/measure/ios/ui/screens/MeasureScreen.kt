@@ -23,7 +23,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -59,6 +58,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -82,14 +82,18 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.measure.ios.ar.ArMeasureController
 import com.measure.ios.ar.ArSurfaceView
 import com.measure.ios.ar.ArUiState
+import com.measure.ios.ar.CameraBackend
+import com.measure.ios.ar.FallbackCameraView
+import com.measure.ios.ar.HybridMeasureController
 import com.measure.ios.ar.ProportionGlyph
 import com.measure.ios.audio.TactileAudioEngine
 import com.measure.ios.ui.components.LiquidGlassCircleButton
 import com.measure.ios.ui.components.ShutterButton
 import com.measure.ios.ui.theme.MeasureColors
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -99,34 +103,51 @@ import kotlin.math.sin
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MeasureScreen(
-    controller: ArMeasureController,
+    controller: HybridMeasureController,
     audioEngine: TactileAudioEngine,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val uiState by controller.uiState.collectAsState()
+    val coroutineScope = rememberCoroutineScope()
 
-    var surfaceViewRef by remember { mutableStateOf<ArSurfaceView?>(null) }
+    val uiState by controller.uiState.collectAsState()
+    val backend by controller.backend.collectAsState()
+
+    var arSurfaceViewRef by remember { mutableStateOf<ArSurfaceView?>(null) }
+    var fallbackCameraRef by remember { mutableStateOf<FallbackCameraView?>(null) }
     var showHistorySheet by remember { mutableStateOf(false) }
     var shutterFlash by remember { mutableStateOf(false) }
 
     val statusPad = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navPad = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, backend) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> controller.resumeSession()
-                Lifecycle.Event.ON_PAUSE -> controller.pauseSession()
+                Lifecycle.Event.ON_RESUME -> {
+                    controller.onResume()
+                    arSurfaceViewRef?.onResume()
+                    fallbackCameraRef?.startPreview()
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    arSurfaceViewRef?.onPause()
+                    fallbackCameraRef?.stopPreview()
+                    controller.onPause()
+                }
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        controller.resumeSession()
+        controller.onResume()
+        arSurfaceViewRef?.onResume()
+        fallbackCameraRef?.startPreview()
+
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            controller.pauseSession()
+            arSurfaceViewRef?.onPause()
+            fallbackCameraRef?.stopPreview()
+            controller.onPause()
         }
     }
 
@@ -135,17 +156,51 @@ fun MeasureScreen(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // ARCore Live Camera Feed
-        AndroidView(
-            factory = { ctx ->
-                ArSurfaceView(ctx, controller).also { surfaceViewRef = it }
-            },
-            modifier = Modifier
-                .fillMaxSize()
-                .onSizeChanged { size ->
-                    controller.setViewport(size.width, size.height)
-                }
-        )
+        // Live Camera Feed: ARCore Primary OR Universal Camera2 Fallback
+        when (backend) {
+            CameraBackend.ARCORE -> {
+                AndroidView(
+                    factory = { ctx ->
+                        ArSurfaceView(ctx, controller.arController).also { view ->
+                            arSurfaceViewRef = view
+                            view.onResume()
+                        }
+                    },
+                    onRelease = { view ->
+                        view.onPause()
+                        if (arSurfaceViewRef === view) arSurfaceViewRef = null
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .onSizeChanged { size ->
+                            controller.setViewport(size.width, size.height)
+                        }
+                )
+            }
+
+            CameraBackend.CAMERA2_IMU -> {
+                AndroidView(
+                    factory = { ctx ->
+                        FallbackCameraView(
+                            context = ctx,
+                            onIntrinsicsReady = { vFov -> controller.setCameraVerticalFov(vFov) }
+                        ).also { view ->
+                            fallbackCameraRef = view
+                            view.startPreview()
+                        }
+                    },
+                    onRelease = { view ->
+                        view.stopPreview()
+                        if (fallbackCameraRef === view) fallbackCameraRef = null
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .onSizeChanged { size ->
+                            controller.setViewport(size.width, size.height)
+                        }
+                )
+            }
+        }
 
         // 3D Projected Measurement Overlay Canvas
         MeasurementOverlayCanvas(
@@ -341,11 +396,19 @@ fun MeasureScreen(
             ShutterButton(
                 onClick = {
                     audioEngine.playShutter()
-                    shutterFlash = true
-                    surfaceViewRef?.captureCameraFrame { cameraBmp ->
-                        saveCompositeSnapshot(context, cameraBmp, uiState)
+                    coroutineScope.launch {
+                        shutterFlash = true
+                        delay(110L)
+                        shutterFlash = false
                     }
-                    shutterFlash = false
+                    when (backend) {
+                        CameraBackend.ARCORE -> arSurfaceViewRef?.captureCameraFrame { bmp ->
+                            saveCompositeSnapshot(context, bmp, uiState)
+                        }
+                        CameraBackend.CAMERA2_IMU -> fallbackCameraRef?.captureFrame { bmp ->
+                            saveCompositeSnapshot(context, bmp, uiState)
+                        }
+                    }
                 }
             )
         }
@@ -449,7 +512,6 @@ private fun CenterPerspectiveReticle(
         contentAlignment = Alignment.Center,
         modifier = modifier.size(136.dp)
     ) {
-        // Broken white ring tilted in 3D surface perspective
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
@@ -466,7 +528,6 @@ private fun CenterPerspectiveReticle(
             val arcSize = size.copy(width = size.width - inset * 2, height = size.height - inset * 2)
             val topLeft = Offset(inset, inset)
 
-            // Two asymmetric broken arcs matching iOS Measure reticle
             drawArc(
                 color = ringColor,
                 startAngle = -158f,
@@ -487,7 +548,6 @@ private fun CenterPerspectiveReticle(
             )
         }
 
-        // Crisp center dot
         Box(
             modifier = Modifier
                 .size(if (isSnapped) 10.dp else 7.dp)
@@ -503,7 +563,6 @@ private fun MeasurementOverlayCanvas(
     modifier: Modifier = Modifier
 ) {
     Canvas(modifier = modifier) {
-        // 1. Closed polygons & 3D extrusions
         uiState.polygons.forEach { poly ->
             if (poly.vertices.size >= 3) {
                 val fillPath = Path().apply {
@@ -522,7 +581,6 @@ private fun MeasurementOverlayCanvas(
                     }
                 )
 
-                // Extruded 3D wireframe walls
                 if (poly.extrudedTopVertices.size == poly.vertices.size) {
                     val topPath = Path().apply {
                         moveTo(poly.extrudedTopVertices[0].x, poly.extrudedTopVertices[0].y)
@@ -549,7 +607,6 @@ private fun MeasurementOverlayCanvas(
             }
         }
 
-        // 2. Confirmed segments
         uiState.segments.forEach { seg ->
             drawLine(
                 color = Color.Black.copy(alpha = 0.28f),
@@ -566,7 +623,6 @@ private fun MeasurementOverlayCanvas(
                 cap = StrokeCap.Round
             )
 
-            // Optional Vernier millimeter scale along segment (double-tap discovery)
             if (seg.showVernierRuler) {
                 val dx = seg.end.x - seg.start.x
                 val dy = seg.end.y - seg.start.y
@@ -598,12 +654,10 @@ private fun MeasurementOverlayCanvas(
             drawCircle(color = Color.White, radius = 6.dp.toPx(), center = seg.end)
         }
 
-        // 3. Active starting point
         uiState.activePointScreen?.let { pt ->
             drawCircle(color = Color.White, radius = 7.dp.toPx(), center = pt)
         }
 
-        // 4. Live dashed preview line
         val pStart = uiState.reticle.previewStartScreen
         val pEnd = uiState.reticle.previewEndScreen
         if (pStart != null && pEnd != null) {
@@ -621,12 +675,14 @@ private fun MeasurementOverlayCanvas(
                 pathEffect = PathEffect.dashPathEffect(floatArrayOf(16f, 12f))
             )
 
-            // Right-angle corner glyph at vertex
             if (uiState.reticle.isRightAngleSnap) {
                 val angle = atan2(pEnd.y - pStart.y, pEnd.x - pStart.x)
                 val r = 18.dp.toPx()
                 val p1 = Offset(pStart.x + cos(angle) * r, pStart.y + sin(angle) * r)
-                val p2 = Offset(pStart.x + cos(angle + Math.PI.toFloat() / 2f) * r, pStart.y + sin(angle + Math.PI.toFloat() / 2f) * r)
+                val p2 = Offset(
+                    pStart.x + cos(angle + Math.PI.toFloat() / 2f) * r,
+                    pStart.y + sin(angle + Math.PI.toFloat() / 2f) * r
+                )
                 drawLine(color = MeasureColors.MeasureYellow, start = p1, end = p2, strokeWidth = 2.dp.toPx())
             }
         }
